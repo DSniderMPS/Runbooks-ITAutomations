@@ -37,7 +37,7 @@ if ([string]::IsNullOrWhiteSpace($ProjectNumber)) {
 $ProjectNumber = "$ProjectNumber".Trim()
 
 
-
+start-sleep -seconds 60   # This gives the Newforma project startup time to complete and have the folders created
 
 <#################################################################################################
 
@@ -47,46 +47,84 @@ $ProjectNumber = "$ProjectNumber".Trim()
 
     $ErrorActionPreference = 'Continue'
 
+    # Windows PowerShell 5.1 may default to older TLS versions; make sure TLS 1.2 is enabled
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
     # Needed to edit the .docx package directly
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-    Connect-AzAccount -identity
-
-      #Set up VantagePoint and retrieve access token
-    Import-Module VantagePoint
-
-    #Retrieve VantagePoint credentials
-    $VaultName = "Paylocity-Key-Vault"
-    $Global:username = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VisionUser" -AsPlainText
-    $Global:password = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VisionPW" -AsPlainText
-    $Global:ClientID = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointClientID" -AsPlainText
-    $Global:ClientSecret = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointClientSecret" -AsPlainText
-    $VPBaseURL = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointAPIURL" -AsPlainText
-
-    #Set VantagePoint database for token retrieval
-    $database = "MPSvp"
-
-    #Get VantagePoint token
-    $Params = @{
-    username = $Username
-    password = $Password
-    ClientID = $ClientID
-    ClientSecret = $ClientSecret
-    database = $database
-    BaseURL = $VPBaseURL
+    # Needed to run the file work with the share account's network credentials
+    if (-not ('NetLogon' -as [type])) {
+        $netLogonCode = @(
+            'using System;'
+            'using System.Runtime.InteropServices;'
+            'public static class NetLogon {'
+            '    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]'
+            '    public static extern bool LogonUser(string user, string domain, string password,'
+            '                                        int logonType, int logonProvider, out IntPtr token);'
+            '}'
+        ) -join "`n"
+        Add-Type -TypeDefinition $netLogonCode
     }
 
+    Import-Module Az.Accounts
 
-    #Retrieve token for subsequent VantagePoint API calls
-    Write-output "Getting VantagePoint token..."
-    $VPAccessToken = Get-VantagePointToken @Params
+    $TenantId   = "2f2f3064-9dcf-49ea-a3ca-341498ba0cea"
+    $AppId      = "413af4fa-ba8b-4671-b724-28316367dc3e"
+    $Thumbprint = "F7132556ADC49014DCE8ECD838B27E7C43C4ED74"
+
+
+    #Notification URL - IT alerts channel.
+    $WebhookURL = "https://default2f2f30649dcf49eaa3ca341498ba0c.ea.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/194aa69bcc994a0cafb4ec1e47cff9de/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=7aJPxwEU_-k7B8a9G9WaJjhMyetIK2EF2R1hSFdZcYM"
+
+
+    #Set up email notifications. It will use a logic app named "Send_IT_Email"
+    $LogicAppURL = "https://prod-57.eastus.logic.azure.com:443/workflows/6b556e09885f49fcbb5ab904a0265a8d/triggers/When_an_HTTP_request_is_received/paths/invoke?api-version=2016-10-01&sp=%2Ftriggers%2FWhen_an_HTTP_request_is_received%2Frun&sv=1.0&sig=eA-bW3ox4bYk-ybuZz57GtIfmr5bdwNlDSHMaOBSRc4"
+    $ITEmail = 'dsnider@mcmillanpazdansmith.com,rjaquez@mcmillanpazdansmith.com'
 
 
 
-        $VPHeaders = New-Object "System.Collections.Generic.Dictionary[[String],[String]]"
-        $VPHeaders.Add("content-type", "application/json")
-        $VPHeaders.Add("Authorization", "Bearer $VPAccessToken")
+    Connect-AzAccount `
+        -ServicePrincipal `
+        -TenantID $TenantId `
+        -ApplicationId $AppId `
+        -CertificateThumbprint $Thumbprint `
+        -ErrorAction Stop | Out-Null
+
+    $database = "MPSvp"
+
+
+    # Retrieve VP credentials to get a token
+    $VaultName = "Paylocity-Key-Vault"
+    $Global:username     = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VisionUser" -AsPlainText -ErrorAction Stop
+    $Global:password     = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VisionPW" -AsPlainText -ErrorAction Stop
+    $Global:ClientID     = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointClientID" -AsPlainText -ErrorAction Stop
+    $Global:ClientSecret = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointClientSecret" -AsPlainText -ErrorAction Stop
+    $Global:BaseURL      = Get-AzKeyVaultSecret -VaultName $vaultName -Name "VantagePointAPIURL" -AsPlainText -ErrorAction Stop
+
+    # The hybrid worker runs as SYSTEM, which the file server won't serve.
+    # The file work runs with this domain account's network credentials (see Invoke-WithNetworkCredential).
+    $ShareUser = Get-AzKeyVaultSecret -VaultName $VaultName -Name "FileShareUser" -AsPlainText -ErrorAction Stop
+    $SharePW   = (Get-AzKeyVaultSecret -VaultName $VaultName -Name "FileSharePW" -ErrorAction Stop).SecretValue   # stays a SecureString
+    $ShareCred = New-Object System.Management.Automation.PSCredential($ShareUser, $SharePW)
+
+    $ShareUNC = '\\mcmillanpazdansmith.com\s'
+
+
+    # Body for the VantagePoint token request (sent in the main script)
+    $body = @{
+
+    username = $Username
+    password = $Password
+    Client_ID = $ClientID
+    Client_Secret = $ClientSecret
+    database = $database
+    Integrated = 'N'
+    grant_type = 'password'
+
+    }
+
 
     $TimeStamp = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow.AddSeconds(20), [System.TimeZoneInfo]::FindSystemTimeZoneById("Eastern Standard Time")).ToString("s")
 
@@ -111,9 +149,9 @@ $ProjectNumber = "$ProjectNumber".Trim()
 ##################################################################################################>
 
     $script:WoConfig = @{
-        ShareRoot      = '\\mps\s\projects'
+        ShareRoot      = "$ShareUNC\projects"
+        TemplatePath   = "$ShareUNC\IT\scripts\VantagePoint API\Project scripts\MPS Architects P.C. .docx"
         SearchDepth    = 2     # levels below ShareRoot to search for the project folder
-        TemplatePath   = '\\mps\s\IT\scripts\VantagePoint API\Project scripts\MPS Architects P.C. .docx'
         OutputSubPath  = 'File Cabinet\1.0_Proj Management\1-2 Owner - Arch Contract'
         FileNameFormat = '{0}_WorkOrder_{1}.docx'   # {0} = project number, {1} = create date
         FileDateFormat = 'yyyy-MM-dd'               # date in the file name
@@ -136,19 +174,46 @@ $ProjectNumber = "$ProjectNumber".Trim()
 
 ##################################################################################################>
 
-    function Write-DebugLine {
+    function Invoke-WithNetworkCredential {
+        # Runs a script block using $Credential for network access only (like "runas /netonly").
+        # It gets its own logon session, so it can't clash with SYSTEM's existing connections.
+        param(
+            [Parameter(Mandatory)][pscredential]$Credential,
+            [Parameter(Mandatory)][scriptblock]$ScriptBlock
+        )
 
-        param([string]$Message)
+        $net   = $Credential.GetNetworkCredential()
+        $token = [IntPtr]::Zero
 
-        Write-Output "Line $($MyInvocation.ScriptLineNumber): $Message"
+        # 9 = LOGON32_LOGON_NEW_CREDENTIALS, 3 = LOGON32_PROVIDER_WINNT50
+        if (-not [NetLogon]::LogonUser($net.UserName, $net.Domain, $net.Password, 9, 3, [ref]$token)) {
+            throw "LogonUser failed for $($Credential.UserName): Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
 
+        $handle = New-Object Microsoft.Win32.SafeHandles.SafeAccessTokenHandle($token)
+        try {
+            [System.Security.Principal.WindowsIdentity]::RunImpersonated($handle, [Action]$ScriptBlock)
+        }
+        finally {
+            $handle.Dispose()
+        }
     }
+
+
+    function Write-DebugLine {
+        # Write-Host (not Write-Output) so the message never becomes part of a function's return value
+        param([string]$Message)
+        Write-Host "Line $($MyInvocation.ScriptLineNumber): $Message"
+    }
+
 
     function Find-ProjectFolder {
         # Returns the folder whose name contains the project number (leading zeros ignored).
         # If several match, returns the most recently modified one.
         [CmdletBinding()]
         param([Parameter(Mandatory)][string]$ProjectNumber)
+
+        Write-DebugLine "Finding $ProjectNumber ..."
 
         # Ignore leading zeros: 00025077.00 also finds folders named 025077.00 (and vice versa)
         $core = $ProjectNumber.TrimStart('0')
@@ -158,11 +223,15 @@ $ProjectNumber = "$ProjectNumber".Trim()
 
         $found = @(
             Get-ChildItem -Path $script:WoConfig.ShareRoot -Directory -Recurse `
-                        -Depth ($script:WoConfig.SearchDepth - 1) `
-                        -Filter "*$core*" -ErrorAction SilentlyContinue |
+                          -Depth ($script:WoConfig.SearchDepth - 1) `
+                          -Filter "*$core*" -ErrorAction SilentlyContinue -ErrorVariable gciErrors |
                 Where-Object { $_.Name -match $pattern }
         )
 
+        # Report a real access or network error instead of "no folder found"
+        if ($found.Count -eq 0 -and $gciErrors) {
+            throw "Folder search failed under $($script:WoConfig.ShareRoot): $($gciErrors[0].Exception.Message)"
+        }
         if ($found.Count -eq 0) {
             throw "No folder containing '$ProjectNumber' (ignoring leading zeros) found under $($script:WoConfig.ShareRoot)."
         }
@@ -172,7 +241,7 @@ $ProjectNumber = "$ProjectNumber".Trim()
 
         if ($found.Count -gt 1) {
             $list = ($found | Sort-Object LastWriteTime -Descending |
-                    ForEach-Object { "  {0:yyyy-MM-dd HH:mm}  {1}" -f $_.LastWriteTime, $_.FullName }) -join "`n"
+                     ForEach-Object { "  {0:yyyy-MM-dd HH:mm}  {1}" -f $_.LastWriteTime, $_.FullName }) -join "`n"
             Write-Warning "$($found.Count) folders match '$ProjectNumber'. Using the most recently modified:`n$list"
         }
         $chosen
@@ -223,9 +292,7 @@ $ProjectNumber = "$ProjectNumber".Trim()
     }
 
 
-
-
-function New-VpProjectDocument {
+    function New-VpProjectDocument {
         <#
         .SYNOPSIS
             Creates a Work Order in the project's Owner - Arch Contract folder from $VPProject data.
@@ -241,6 +308,8 @@ function New-VpProjectDocument {
 
             [switch]$Force   # overwrite if the file already exists
         )
+
+        Write-DebugLine "Starting main function"
 
         $ProjectNumber = $ProjectNumber.Trim()
 
@@ -287,7 +356,7 @@ function New-VpProjectDocument {
 
         if (-not (Test-Path -LiteralPath $outDir)) {
             Write-Warning "Creating missing folder: $outDir"
-            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $outDir -Force -ErrorAction Stop | Out-Null
         }
 
         # 3. Copy the template to a local temp file, fill it in, then copy to the project folder
@@ -316,19 +385,32 @@ function New-VpProjectDocument {
 ##################################################################################################>
 
 
-        try {
+try {
+    # VantagePoint token
+    Write-Output "Getting VantagePoint token..."
+    $tokenHeaders = @{ 'content-type' = 'application/x-www-form-urlencoded' }
+    $AccessToken = (Invoke-RestMethod "$BaseURL/token" -Method Post -Body $body -Headers $tokenHeaders -ErrorAction Stop).access_token
+    if (-not $AccessToken) { throw "Vantagepoint token request returned no access_token." }
 
-            $URL = "$VPBaseURL/project/$([uri]::EscapeDataString($ProjectNumber))"
+    $headers = @{ Authorization = "Bearer $AccessToken" }
 
-            $VPProject = Invoke-RestMethod $URL -Method Get -headers $VPheaders -ErrorAction Stop
+    # VantagePoint project record
+    Write-Output "Retrieving project $ProjectNumber..."
+    $URL = "$BaseURL/project/$([uri]::EscapeDataString($ProjectNumber))"
+    $VPProject = Invoke-RestMethod $URL -Method Get -Headers $headers -ErrorAction Stop
+    if ($VPProject -is [array]) { $VPProject = $VPProject[0] }
 
-            # The API can return a single-item array; use the record itself
-            if ($VPProject -is [array]) { $VPProject = $VPProject[0] }
+    # File work runs with the domain account's network identity
+    Write-Output "Creating work order..."
+    $script:WoResult = $null
+    Invoke-WithNetworkCredential -Credential $ShareCred -ScriptBlock {
+        $script:WoResult = New-VpProjectDocument -ProjectNumber $ProjectNumber
+    }
+    Write-Output "Created: $($script:WoResult.FullName)"
+}
+catch {
+    $StatusMessage = "$ProjectNumber : $($_.Exception.GetBaseException().Message)"
+    Write-Error $StatusMessage
+}
 
-            $file = New-VpProjectDocument -ProjectNumber $ProjectNumber
-            Write-Output "Created: $($file.FullName)"
-        }
-        catch {
-            $StatusMessage = "$ProjectNumber : $($_.Exception.Message)"
-            Write-Error $StatusMessage
-        }
+Write-Output "Status: $StatusMessage"
