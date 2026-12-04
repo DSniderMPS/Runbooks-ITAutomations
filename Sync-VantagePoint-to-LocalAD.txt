@@ -103,6 +103,14 @@ param (
         }
     }
 
+    function Write-DebugLine {
+    
+        param([string]$Message)
+        
+        Write-Output "Line $($MyInvocation.ScriptLineNumber): $Message"
+    
+    }
+
     function Convert-ToAdaptiveCard {
         param (
             [Parameter(Mandatory)]
@@ -341,11 +349,15 @@ param (
 
     $URL = "$BaseURL/employee/$user"
 
+    Write-DebugLine "Retrieving user $user..."
+
     $response = ""
     $response = Invoke-RestMethod $URL -Method get -headers $headers -ErrorAction Stop
 
     #Retrieve supervisor email
     $URL = "$BaseURL/employee/$($response.supervisor)"
+
+    Write-DebugLine "Retrieving supervisor $($response.supervisor) "
 
     $Supervisor = ""
     $Supervisor = Invoke-RestMethod $URL -Method get -headers $headers
@@ -368,6 +380,9 @@ param (
 
     # Find A/D user record
         $Email = $response.email
+
+        Write-DebugLine "Getting aduser $($response.email)"
+
         $filter = "UserPrincipalName -eq '$Email'"
 
         $adUser = $null
@@ -378,11 +393,13 @@ param (
 
         if ($adUser)  {
 
-            $adUser
+            Write-DebugLine "(Start) Aduser retrieved ******************"
+             $adUser
+             Write-DebugLine "(End) Aduser retrieved ******************"
             
         } Else {
 
-            write-output "Email not found in Active Directory: $Email"
+            Write-DebugLine "Email not found in Active Directory: $Email"
             Add-Audit $User "Email Not Found" $Email "Failure"
             Continue # this ends processing for this user and skips to the next user 
         }
@@ -394,11 +411,11 @@ param (
         $Manager = Get-ADUser -Filter $filter -Properties SamAccountName,givenname,sn,DistinguishedName
 
         if ($Manager ) {
-                write-output "Manager from AD (follows below): "
+                write-debugline "Manager from AD (follows below): "
                 $Manager
 
                 if ($aduser.manager -ne $Manager.DistinguishedName) {
-                        write-output  "Manager has changed."
+                        write-debugline  "Manager has changed."
 
                         Try {
                             #Update Manager
@@ -416,7 +433,7 @@ param (
 
 
         } Else {
-                write-output "Supervisor email not found in Active Directory: $Email"
+                write-debugline "Supervisor email not found in Active Directory: $Email"
                 Add-Audit $adUser.displayName "Manager email not found in A/D" $Email "Failure"
         }
      
@@ -427,7 +444,7 @@ param (
     # Update job title
         if ($adUser.jobtitle -ne $response.title) {
 
-            write-output "Job title has changed."
+            write-debugline "Job title has changed."
 
             Try {
                 # Update Job title
@@ -441,11 +458,14 @@ param (
 
             }
         }
+        Else {
+            write-debugline "Job title has NOT changed."
+        }
 
     # Update location
         if ($adUser.physicalDeliveryOfficeName -ne $response.custOfficeLocation) {
 
-            write-output "Office Location has changed: $($response.custOfficeLocation)"
+            write-debugline "Office Location has changed: $($response.custOfficeLocation)"
 
             # update location 
             Try {
@@ -459,11 +479,14 @@ param (
                 Add-Audit $adUser.displayName "Office Location" $($response.custOfficeLocation) "Failure"
             }
         }
+        Else {
+            write-debugline "Office location has NOT changed."
+        }
 
     #Update EmployeeID
         if ($aduser.employeeID -ne $User) {
 
-            write-output "Employee ID is updated: $User"
+            write-debugline "Employee ID is updated: $User"
 
             # update EmployeeID 
             Try {
@@ -479,6 +502,10 @@ param (
 
         }
 
+        Else {
+            write-debugline "Employee ID $User has NOT changed."
+        }
+
     #Update Department with Practice Area
 
         #find the current practice area
@@ -492,11 +519,11 @@ param (
         # Some Practice areas for employees have ":Emp" appended. We want to remove those
         $PracticeArea = $PracticeArea.replace(":Emp","")
 
-        write-output "Dept (Practice Area): $PracticeArea"
+        write-debugline "Dept (Practice Area): $PracticeArea"
 
         if ($aduser.department -ne $PracticeArea) {
 
-            write-output "Department is updated: $PracticeArea"
+            write-debugline "Department is updated: $PracticeArea"
 
             # update EmployeeID 
             Try {
@@ -510,6 +537,9 @@ param (
                 Add-Audit $adUser.displayName "Department" $PracticeArea "Failure"
             }
 
+        }
+        Else {
+            write-debugline "Dept (Practice Area) has NOT changed."
         }
 
 <#####################################################################################################
@@ -570,7 +600,7 @@ $EmailHtmlBody = @"
             -Body $payload `
             -ContentType "application/json"
 
-        Write-Output "Email sent via Logic App"
+        write-debugline "Email sent via Logic App"
     }
     catch {
         Write-Error "Failed to call Logic App. $_"
